@@ -47,12 +47,14 @@ export interface TryOnMetafield {
   offsetY: number;
   source: string | null;
   shownCarat?: number | null;  // rings: carat of the stone in the try-on image (other carats are drawn bigger / smaller from it)
-  metalImages?: Partial<Record<MetalKey, string>> | null;   // try-on image per metal (from each metal variant's photo)
+  metalImages?: Record<string, string> | null;   // try-on image per metal value: { "v:silver - 1": url, W: url, … }
 }
 
 /* Metal of a variant option value, same words as the storefront script (theme-src/tryon.js). */
 export type MetalKey = "Y" | "W" | "R" | "P";
-const METAL_WORDS: Record<MetalKey, string[]> = { R: ["rose"], W: ["white"], P: ["platinum", "plat"], Y: ["yellow", "gold"] };
+const METAL_WORDS: Record<MetalKey, string[]> = { R: ["rose"], W: ["white", "silver", "sterling", "925"], P: ["platinum", "plat"], Y: ["yellow", "gold"] };
+/** Key of a store metal value for per-metal images, the same in the viewer: "v:" + lower-case trimmed text. */
+export const metalKey = (value: string) => "v:" + value.toLowerCase().trim();
 export function metalOf(value: string | null | undefined): MetalKey | null {
   const v = String(value ?? "").toLowerCase();
   return (["R", "W", "P", "Y"] as MetalKey[]).find((k) => METAL_WORDS[k].some((w) => v.includes(w))) ?? null;

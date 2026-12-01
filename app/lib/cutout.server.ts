@@ -17,9 +17,10 @@ export async function cutOutRing(input: Buffer, { tolerance = 28, strictWhite = 
   const med = (c: number) => border.map((i) => data[i * 4 + c]).sort((a, b) => a - b)[border.length >> 1];
   const bg = [med(0), med(1), med(2)];
   if (Math.min(...bg) < 170) throw new NonRetryable("Photo background is not plain/light — upload your own PNG or use AI mode");
-  // Bracelets on a pure white backdrop (AI images are #FFFFFF) → be strict: only near-perfect white is background. White diamonds
-  // (≈245–250) are then kept instead of being cut out with it (they looked see-through on tennis bracelets).
-  if (strictWhite && Math.min(...bg) >= 250) tolerance = Math.min(tolerance, 6);   // bracelets only (rings keep 28)
+  // AI images on a pure white backdrop (#FFFFFF) → be strict: only near-perfect white is background. White diamonds
+  // (≈245–250) are then kept instead of being cut out with it (they looked see-through on rings and tennis bracelets).
+  // Product photos (local mode) keep the wider tolerance: their backdrop is rarely pure white.
+  if (strictWhite && Math.min(...bg) >= 250) tolerance = Math.min(tolerance, 6);
 
   const dist = (i: number) => Math.max(Math.abs(data[i * 4] - bg[0]), Math.abs(data[i * 4 + 1] - bg[1]), Math.abs(data[i * 4 + 2] - bg[2]));
   const isBg = new Uint8Array(N), stack: number[] = [];
@@ -66,14 +67,24 @@ export async function cutOutRing(input: Buffer, { tolerance = 28, strictWhite = 
     if (edge && metal / edge > 0.45) for (const i of comp) isBg[i] = 1;
   }
 
-  // Alpha: background = 0; pixels next to the background fade by how close they are to its colour (soft edge)
+  // Alpha: background = 0. The 2 px next to the background are a mix of jewellery and backdrop: alpha by how far
+  // they are from the backdrop colour, and the backdrop is taken OUT of their colour ("un-mixed"), so no white rim
+  // shows on dark skin.
+  const near = new Uint8Array(N);
+  for (let pass = 0; pass < 2; pass++) for (let i = 0; i < N; i++) {
+    if (isBg[i] || near[i]) continue;
+    const x = i % W, o = (j: number) => isBg[j] || (pass > 0 && near[j] === 1);
+    if ((x > 0 && o(i - 1)) || (x < W - 1 && o(i + 1)) || (i >= W && o(i - W)) || (i < N - W && o(i + W))) near[i] = pass + 1;
+  }
   let kept = 0;
   for (let i = 0; i < N; i++) {
     if (isBg[i]) { data[i * 4 + 3] = 0; continue; }
     kept++;
-    const x = i % W;
-    const edge = (x > 0 && isBg[i - 1]) || (x < W - 1 && isBg[i + 1]) || (i >= W && isBg[i - W]) || (i < N - W && isBg[i + W]);
-    if (edge) data[i * 4 + 3] = Math.min(255, Math.round((dist(i) / (tolerance * 2.5)) * 255));
+    if (!near[i]) continue;
+    const a = Math.min(1, dist(i) / (near[i] === 1 ? 60 : 30));
+    if (a <= 0.02) { data[i * 4 + 3] = 0; continue; }
+    for (let c = 0; c < 3; c++) data[i * 4 + c] = Math.max(0, Math.min(255, Math.round((data[i * 4 + c] - (1 - a) * bg[c]) / a)));
+    data[i * 4 + 3] = Math.round(a * 255);
   }
   if (kept < N * 0.02) throw new NonRetryable("Could not find the ring in the photo");
 

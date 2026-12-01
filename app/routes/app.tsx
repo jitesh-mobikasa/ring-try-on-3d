@@ -19,6 +19,7 @@ export default function App() {
     <AppProvider isEmbeddedApp apiKey={apiKey}>
       <NavMenu>
         <Link to="/app" rel="home">Products</Link>
+        <Link to="/app/looks">Curated Looks</Link>
         <Link to="/app/setup">Theme setup</Link>
       </NavMenu>
       <Outlet />

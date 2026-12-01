@@ -7,7 +7,6 @@ embedded = true
 
 [build]
 automatically_update_urls_on_dev = true
-include_config_on_deploy = true
 
 [access_scopes]
 # products: read photos + write the tryon.asset metafield · files: store generated try-on images in Shopify Files

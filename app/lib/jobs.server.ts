@@ -6,11 +6,12 @@ import { Prisma, type JewelleryKind, type Shop, type TryOnAsset } from "@prisma/
 import db from "../db.server";
 import { unauthenticated } from "../shopify.server";
 import { errorMessage, NonRetryable } from "./errors";
-import { deleteFile, uploadPng } from "./files.server";
+import { uploadPng } from "./files.server";
 import { currentView, generateTryOnImage, usesAI } from "./generator.server";
 import { gql, type Admin } from "./graphql.server";
 import { writeAssetMetafield } from "./metafields.server";
-import { metalOf, type MetalKey } from "./shared";
+import { dropFiles, filesOf, previousOf, snapshotOf } from "./history.server";
+import { metalKey, metalOf } from "./shared";
 import { detectKind } from "./shared";
 
 const MAX_ATTEMPTS = 3;
@@ -28,7 +29,14 @@ export interface ProductRef {
   mediaId: string | null;
   mediaUrl: string | null;
   detectedKind: JewelleryKind; // ring / bracelet / other, from Shopify category, type, tags, title
-  metalPhotos?: Partial<Record<MetalKey, { mediaId: string; url: string }>>;   // photo of each metal variant (fetchProduct only)
+  metalPhotos?: Record<string, { mediaId: string; url: string }>;   // photo of each metal value, keyed by metalKey() (fetchProduct only)
+  images?: { id: string; url: string }[];   // every product photo, in Shopify's order (fetchProduct only)
+}
+
+/** The photo to generate from: the one the owner chose (if it is still on the product), else the featured photo. */
+export function withChosenPhoto<T extends ProductRef>(product: T, asset?: Pick<TryOnAsset, "chosenMediaId"> | null): T {
+  const pick = asset?.chosenMediaId && product.images?.find((i) => i.id === asset.chosenMediaId);
+  return pick ? { ...product, mediaId: pick.id, mediaUrl: pick.url } : product;
 }
 
 /** The kind the product is treated as: the merchant's choice if set, else what was detected. */
@@ -136,8 +144,9 @@ async function runJob(job: TryOnAsset): Promise<void> {
     const { admin } = await unauthenticated.admin(job.shop);
 
     // Always use the product's CURRENT main photo (it may have changed since queuing)
-    const product = await fetchProduct(admin, job.productId);
-    if (!product) { await db.tryOnAsset.delete({ where: { id: job.id } }); return; }
+    const fetched = await fetchProduct(admin, job.productId);
+    if (!fetched) { await db.tryOnAsset.delete({ where: { id: job.id } }); return; }
+    const product = withChosenPhoto(fetched, job);   // the owner's chosen photo, else the featured one
     if (!product.mediaUrl) throw new NonRetryable("Product has no photo");
 
     const kind = effectiveKind(product, job);
@@ -148,32 +157,33 @@ async function runJob(job: TryOnAsset): Promise<void> {
       filename: `tryon-${job.productId.split("/").pop()}-${Date.now()}.png`,
       alt: `Try-on image: ${product.title}`,
     });
-    if (job.resultFileId && job.resultFileId !== file.id) await deleteFile(admin, job.resultFileId);
     if (usesAI()) await db.shop.update({ where: { shop: job.shop }, data: { usedThisPeriod: { increment: 1 } } });
 
     // One try-on image per metal: each metal variant with its own photo gets its own image (a real yellow gold
     // bracelet instead of a recoloured white one). The metal shown in the main photo reuses the main image.
     // A metal that fails is skipped (the viewer then recolours the main image); the product is still ready.
-    const metalImages: Partial<Record<MetalKey, { url: string; fileId: string; sourceMediaId: string }>> = {};
-    for (const [m, ph] of Object.entries(product.metalPhotos ?? {}) as [MetalKey, { mediaId: string; url: string }][]) {
-      if (ph.mediaId === product.mediaId) { metalImages[m] = { url: file.url, fileId: file.id, sourceMediaId: ph.mediaId }; continue; }
+    // Keyed by the store's own value ("v:silver - 1", "v:18k champagne" …), so any naming works.
+    const metalImages: Record<string, { url: string; fileId: string; sourceMediaId: string }> = {};
+    const byMedia: Record<string, { url: string; fileId: string; sourceMediaId: string }> = {};
+    if (product.mediaId) byMedia[product.mediaId] = { url: file.url, fileId: file.id, sourceMediaId: product.mediaId };
+    for (const [m, ph] of Object.entries(product.metalPhotos ?? {})) {
+      if (byMedia[ph.mediaId]) { metalImages[m] = byMedia[ph.mediaId]; continue; }   // same photo → same image, no 2nd AI call
       if (usesAI() && (await quotaLeft(job.shop)) <= 0) { console.warn(label, `metal ${m}: monthly AI limit reached, skipped`); continue; }
       try {
         console.log(label, `generating ${kind} (metal ${m})…`);
         const mf = await uploadPng(admin, await generateTryOnImage(ph.url, kind), {
-          filename: `tryon-${job.productId.split("/").pop()}-${m}-${Date.now()}.png`,
-          alt: `Try-on image: ${product.title} (${m})`,
+          filename: `tryon-${job.productId.split("/").pop()}-${m.replace(/[^a-z0-9]+/gi, "-")}-${Date.now()}.png`,
+          alt: `Try-on image: ${product.title} (${m.replace(/^v:/, "")})`,
         });
-        metalImages[m] = { url: mf.url, fileId: mf.id, sourceMediaId: ph.mediaId };
+        metalImages[m] = byMedia[ph.mediaId] = { url: mf.url, fileId: mf.id, sourceMediaId: ph.mediaId };
         if (usesAI()) await db.shop.update({ where: { shop: job.shop }, data: { usedThisPeriod: { increment: 1 } } });
       } catch (e) {
         console.warn(label, `metal ${m} failed:`, errorMessage(e));
       }
     }
-    // remove the previous per-metal files that are no longer used
-    const keep = new Set([file.id, ...Object.values(metalImages).map((x) => x!.fileId)]);
-    for (const old of Object.values((job.metalImages ?? {}) as Record<string, { fileId?: string }>))
-      if (old?.fileId && !keep.has(old.fileId)) await deleteFile(admin, old.fileId).catch(() => undefined);
+    // History: the image this replaces becomes the backup ("Restore previous"); the backup before it is deleted
+    const backup = snapshotOf(job);
+    await dropFiles(admin, filesOf(previousOf(job)), [file.id, ...Object.values(metalImages).map((x) => x!.fileId), ...filesOf(backup)]);
 
     const done = await db.tryOnAsset.update({
       where: { id: job.id },
@@ -182,6 +192,7 @@ async function runJob(job: TryOnAsset): Promise<void> {
         sourceMediaId: product.mediaId, sourceUrl: product.mediaUrl,
         resultFileId: file.id, resultUrl: file.url, view: currentView(kind), kind,
         metalImages: Object.keys(metalImages).length ? metalImages : Prisma.DbNull,
+        ...(backup ? { previous: backup as object } : {}),
       },
     });
     await writeAssetMetafield(admin, done);
@@ -206,24 +217,48 @@ interface ProductQuery {
     tags: string[];
     category: { fullName: string } | null;
     featuredMedia: { id: string; image?: { url: string } | null } | null;
+    media: { nodes: { id: string; mediaContentType: string; image?: { url: string } | null }[] };
     options: { name: string; values: string[] }[];
     variants: { nodes: { selectedOptions: { name: string; value: string }[]; media: { nodes: { id: string; image?: { url: string } | null }[] } }[] };
   } | null;
 }
 
-/** The photo of each metal: the metal option (named "Metal…", or the option whose values are metals) and the first
-    variant of each metal that has its own photo. Only when the product comes in 2+ metals. */
+/** The photo of each metal value. The option: named Metal…, else Colour / Material / Finish / Tone, else the one whose
+    values are metal words. Every value that has a variant photo gets one, keyed by its own text (metalKey), whatever
+    the merchant called it ("Silver - 1", "18K Champagne"). A recognised metal word also gets its colour key (Y/W/R/P)
+    as a fallback. Only when 2+ values have different photos. */
 function metalPhotos(p: NonNullable<ProductQuery["product"]>): ProductRef["metalPhotos"] {
-  const opt = p.options.find((o) => /metal/i.test(o.name))
-    ?? p.options.find((o) => new Set(o.values.map(metalOf).filter(Boolean)).size >= 2);
+  const named = [
+    p.options.find((o) => /metal/i.test(o.name)),
+    p.options.find((o) => /colou?r|material|finish|tone/i.test(o.name)),
+    p.options.find((o) => new Set(o.values.map(metalOf).filter(Boolean)).size >= 2),
+  ].filter((o): o is NonNullable<typeof o> => !!o);
+  // The photos decide: the option whose values really change the photo (each value always has the same photo, and
+  // 2+ values have different ones). E.g. "Color: Gold / Silver" + "metal: Silver - 1 / Gold - 1" with the photos set
+  // per Color → Color is used (the metal option there doesn't match the photos at all).
+  const photoOf = (v: (typeof p.variants.nodes)[number]) => v.media.nodes.find((n) => n.image?.url)?.id;
+  const follows = (name: string) => {
+    const per: Record<string, Set<string>> = {};
+    for (const v of p.variants.nodes) {
+      const val = v.selectedOptions.find((o) => o.name === name)?.value, ph = photoOf(v);
+      if (val && ph) (per[val] ??= new Set()).add(ph);
+    }
+    const sets = Object.values(per);
+    return sets.length >= 2 && sets.every((s) => s.size === 1) && new Set(sets.map((s) => [...s][0])).size >= 2;
+  };
+  const opt = [...named, ...p.options].find((o) => follows(o.name)) ?? named[0];
   if (!opt) return undefined;
   const out: NonNullable<ProductRef["metalPhotos"]> = {};
   for (const v of p.variants.nodes) {
-    const m = metalOf(v.selectedOptions.find((o) => o.name === opt.name)?.value);
+    const value = v.selectedOptions.find((o) => o.name === opt.name)?.value;
     const media = v.media.nodes.find((n) => n.image?.url);
-    if (m && media && !out[m]) out[m] = { mediaId: media.id, url: media.image!.url };
+    if (!value || !media) continue;
+    const ph = { mediaId: media.id, url: media.image!.url };
+    out[metalKey(value)] ??= ph;
+    const m = metalOf(value);
+    if (m) out[m] ??= ph;
   }
-  return Object.keys(out).length >= 2 ? out : undefined;
+  return new Set(Object.values(out).map((x) => x.mediaId)).size >= 2 ? out : undefined;
 }
 
 export async function fetchProduct(admin: Admin, productId: string): Promise<ProductRef | null> {
@@ -232,6 +267,7 @@ export async function fetchProduct(admin: Admin, productId: string): Promise<Pro
       product(id: $id) {
         id title productType tags category { fullName }
         featuredMedia { id ... on MediaImage { image { url } } }
+        media(first: 20) { nodes { id mediaContentType ... on MediaImage { image { url } } } }
         options { name values }
         variants(first: 100) { nodes { selectedOptions { name value } media(first: 1) { nodes { id ... on MediaImage { image { url } } } } } }
       }
@@ -241,6 +277,7 @@ export async function fetchProduct(admin: Admin, productId: string): Promise<Pro
     id: p.id, title: p.title, mediaId: p.featuredMedia?.id ?? null, mediaUrl: p.featuredMedia?.image?.url ?? null,
     detectedKind: detectKind({ category: p.category?.fullName, productType: p.productType, tags: p.tags, title: p.title }),
     metalPhotos: metalPhotos(p),
+    images: p.media.nodes.filter((m) => m.image?.url).map((m) => ({ id: m.id, url: m.image!.url })),
   };
 }
 

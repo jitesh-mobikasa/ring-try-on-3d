@@ -5,10 +5,10 @@ import { NonRetryable } from "./errors";
 
 const RING_PROMPT = `Redraw EXACTLY this ring for a virtual try-on app.
 Keep the same metal colour, stone shape, stone count, stone colour, prongs and setting details. Do not redesign it.
-View: from directly above, as the ring looks when worn on a finger and seen from the back of the hand —
-the band runs horizontally from the left edge to the right edge, the centre stone faces the camera in the middle.
-Only the ring. No hand, no finger, no box, no text, no reflection, no shadow.
-Plain pure white background (#FFFFFF), perfectly flat. The ring is centred and fills about 90% of the image width. Photorealistic jewellery lighting.`;
+View: STRICT bird's-eye orthographic top-down view — camera is DIRECTLY above the ring, pointing straight down, zero tilt, zero angle, zero perspective. No 3D depth, no vanishing point, no foreshortening.
+The band runs perfectly horizontal from the left edge to the right edge. The centre stone faces the camera dead-centre. The ring appears completely flat as if drawn from above with no depth.
+Only the ring. No hand, no finger, no box, no text, no shadow, no reflection, no dark background, no vignette, no gradient.
+Plain pure white background (#FFFFFF). Soft even front lighting — no dramatic spotlight, no glowing halo, no dark gradient. The ring is centred and fills about 90% of the image width.`;
 
 // Bracelets are often photographed lying flat in a circle or coiled; the viewer needs the FRONT half as worn,
 // running left → right across the wrist, seen from the front at eye level (the viewer draws it flat, as made).
@@ -41,14 +41,16 @@ export async function openaiTopView(photo: Buffer, kind: TopViewKind = "ring"): 
     .toBuffer();
 
   const form = new FormData();
-  form.append("model", process.env.OPENAI_IMAGE_MODEL || "gpt-image-1");
+  form.append("model", process.env.OPENAI_IMAGE_MODEL || "gpt-image-2.5-flare");
+  form.append("quality", "medium");
   form.append("image", new Blob([new Uint8Array(input)], { type: "image/png" }), `${kind}.png`);
   form.append("prompt", kind === "bracelet" ? BRACELET_PROMPT : RING_PROMPT);
   form.append("size", "1024x1024");
   // Transparent background straight from the model: nothing has to be cut out afterwards, so white diamonds
   // (almost the colour of a white backdrop) stay solid. Models that don't support it are retried without.
-  // Off by default (OPENAI_TRANSPARENT=1 to try it): gpt-image-2 doesn't support it.
-  if (process.env.OPENAI_TRANSPARENT === "1") { form.append("background", "transparent"); form.append("output_format", "png"); }
+  // gpt-image-2.5-flare supports transparent background natively — enabled by default.
+  // Set OPENAI_TRANSPARENT=0 to disable (e.g. when using an older model via OPENAI_IMAGE_MODEL).
+  if (process.env.OPENAI_TRANSPARENT !== "0") { form.append("background", "transparent"); form.append("output_format", "png"); }
 
   let res = await fetch("https://api.openai.com/v1/images/edits", {
     method: "POST",

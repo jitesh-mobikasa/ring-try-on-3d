@@ -17,5 +17,15 @@
     {%- for v in p.variants -%}
       { "id": {{ v.id }}, "price": {{ v.price | divided_by: 100.0 }}, "available": {{ v.available | json }}, "options": {{ v.options | json }} }{%- unless forloop.last -%},{%- endunless -%}
     {%- endfor -%}
-  ]
+  ],
+  "variantImages": {
+    {%- assign vi_first = true -%}
+    {%- for v in p.variants -%}
+      {%- if v.image -%}
+        {%- unless vi_first -%},{%- endunless -%}
+        "{{ v.id }}":{{ v.image | image_url: width: 800 | prepend: 'https:' | json }}
+        {%- assign vi_first = false -%}
+      {%- endif -%}
+    {%- endfor -%}
+  }
 }

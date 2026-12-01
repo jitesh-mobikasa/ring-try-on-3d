@@ -5,9 +5,10 @@
    the background worker (app/lib/jobs.server.ts) generates them one by one. */
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/node";
 import { useFetcher, useLoaderData, useNavigate, useRevalidator, useSearchParams } from "@remix-run/react";
-import { useIndexResourceState, Badge, Banner, BlockStack, Box, Button, ButtonGroup, Card, IndexTable, InlineGrid, InlineStack, Layout, Modal, Page, ProgressBar, Select, SkeletonBodyText, Text, TextField } from "@shopify/polaris";
+import { useIndexResourceState, ActionList, Popover, Badge, Banner, BlockStack, Box, Button, ButtonGroup, Card, IndexTable, InlineStack, Layout, Modal, Page, ProgressBar, Select, SkeletonBodyText, Text, TextField } from "@shopify/polaris";
 import type { AssetStatus, AssetView, JewelleryKind } from "@prisma/client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import db from "../db.server";
 import { cancelQueued, effectiveKind, enqueue, fetchProduct, getShop, quotaLeft, setPaused } from "../lib/jobs.server";
@@ -16,6 +17,7 @@ import { bulkCandidates, bulkCounts, catalogCounts, isSyncing, queueInBackground
 import type { Admin } from "../lib/graphql.server";
 import { isBusy, KIND_LABEL, numericId, STATUS } from "../lib/shared";
 import { ClickableThumb, CompareModal } from "../components/CompareModal";
+import { previousOf } from "../lib/history.server";
 import { ClientOnly } from "../components/ClientOnly";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -38,7 +40,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const [list, catalog, counts, bulk, quota] = await Promise.all([
     listFromDb(shop, { q, kind: kindFilter, tryon: tryonFilter, status: statusFilter, page }),
     catalogCounts(shop),
-    db.tryOnAsset.groupBy({ by: ["status"], where: { shop }, _count: true }),
+    // only images of products that still exist (a deleted / re-imported product leaves its old row behind)
+    db.product.findMany({ where: { shop }, select: { productId: true } })
+      .then((ps) => db.tryOnAsset.groupBy({ by: ["status"], where: { shop, productId: { in: ps.map((p) => p.productId) } }, _count: true })),
     bulkCounts(shop),
     usesAI() ? quotaLeft(shop) : Promise.resolve(Infinity),
   ]);
@@ -73,7 +77,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           view: (a?.view ?? "photo") as AssetView,
           error: a?.error ?? null,
           // the main photo is newer than the one the try-on image was made from
-          stale: !!a && a.status === "ready" && !!p.mediaId && !!a.sourceMediaId && a.sourceMediaId !== p.mediaId,
+          stale: !!a && a.status === "ready" && !!(a.chosenMediaId ?? p.mediaId) && !!a.sourceMediaId && a.sourceMediaId !== (a.chosenMediaId ?? p.mediaId),   // vs the chosen photo
+          enabled: a?.enabled ?? true,   // "On store" toggle
+          hasPrevious: !!previousOf(a),   // a backup image exists → "Restore"
+          previousImage: previousOf(a)?.resultUrl ?? null,   // shown next to the current one, to compare
         },
       };
     }),
@@ -141,20 +148,7 @@ export const action = async ({ request }: ActionFunctionArgs): Promise<ActionDat
 
 type ProductItem = ReturnType<typeof useLoaderData<typeof loader>>["products"][number];
 
-const short = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t);
 
-function StatCard({ title, value, note, onClick }: { title: string; value: number; note: string; onClick?: () => void }) {
-  const body = (
-    <Card>
-      <BlockStack gap="200">
-        <Text as="h3" variant="headingSm" tone="subdued">{title}</Text>
-        <Text as="p" variant="heading2xl">{value}</Text>
-        <Text as="p" tone="subdued" variant="bodySm">{note}</Text>
-      </BlockStack>
-    </Card>
-  );
-  return onClick ? <div role="button" tabIndex={0} style={{ cursor: "pointer" }} onClick={onClick} onKeyDown={(e) => e.key === "Enter" && onClick()}>{body}</div> : body;
-}
 
 const ago = (iso: string | null) => {
   if (!iso) return "never";
@@ -207,6 +201,7 @@ export default function Dashboard() {
       primaryAction={{ content: "Generate all", onAction: () => setBulkOpen(true), disabled: !canGenerate || !bulk.all || syncing, loading: pendingIntent === "bulk" }}
       secondaryActions={[{ content: syncing ? "Syncing…" : "Sync products", onAction: () => post({ intent: "sync" }), loading: syncing, disabled: syncing }]}
     >
+      <style>{STYLES}</style>
       <Layout>
         {!canGenerate && (
           <Layout.Section>
@@ -248,27 +243,19 @@ export default function Dashboard() {
         )}
 
         <Layout.Section>
-          <InlineGrid columns={{ xs: 2, md: 4 }} gap="400">
-            <StatCard title="Products" value={catalog.products}
-              note={sync.running ? "Syncing with Shopify…" : `Synced ${ago(sync.at)}`} />
-            <StatCard title="Rings" value={catalog.byKind.ring} note="Try on a finger" onClick={() => setFilter("kind", "ring")} />
-            <StatCard title="Bracelets" value={catalog.byKind.bracelet} note="Try on the wrist" onClick={() => setFilter("kind", "bracelet")} />
-            <Card>
-              <BlockStack gap="200">
-                <Text as="h3" variant="headingSm" tone="subdued">Try-on ready</Text>
-                <InlineStack gap="100" blockAlign="baseline">
-                  <Text as="p" variant="heading2xl">{ready}</Text>
-                  <Text as="span" tone="subdued">/ {tryable}</Text>
-                </InlineStack>
-                <ProgressBar progress={tryable ? Math.round(ready / tryable * 100) : 0} size="small" tone="success" />
-                <Text as="p" tone="subdued" variant="bodySm">
-                  {(counts.queued ?? 0) + (counts.processing ?? 0) > 0
-                    ? `${(counts.queued ?? 0) + (counts.processing ?? 0)} in progress`
-                    : counts.failed ? `${counts.failed} failed` : tryable && ready >= tryable ? "All done" : `${Math.max(0, tryable - ready)} to generate`}
-                </Text>
-              </BlockStack>
-            </Card>
-          </InlineGrid>
+          <Card padding="0">
+            <div className="tryon-stats">
+              <Stat label="Products" value={catalog.products} note={sync.running ? "Syncing with Shopify…" : `Synced ${ago(sync.at)}`} />
+              <Stat label="Rings" value={catalog.byKind.ring} note="Tried on a finger" onClick={() => setFilter("kind", "ring")} />
+              <Stat label="Bracelets" value={catalog.byKind.bracelet} note="Tried on the wrist" onClick={() => setFilter("kind", "bracelet")} />
+              <Stat label="Try-on ready" value={ready} of={tryable}
+                note={(counts.queued ?? 0) + (counts.processing ?? 0) > 0
+                  ? `${(counts.queued ?? 0) + (counts.processing ?? 0)} in progress`
+                  : counts.failed ? `${counts.failed} failed` : tryable && ready >= tryable ? "All done" : `${Math.max(0, tryable - ready)} to generate`}
+                noteTone={counts.failed && !((counts.queued ?? 0) + (counts.processing ?? 0)) ? "critical" : undefined}
+                progress={tryable ? Math.round(ready / tryable * 100) : 0} />
+            </div>
+          </Card>
         </Layout.Section>
 
         <Layout.Section>
@@ -322,7 +309,7 @@ export default function Dashboard() {
                 disabled: !canGenerate,
                 onAction: () => { post({ intent: "selected", ids: JSON.stringify(selectedIds) }); clearSelection(); },
               }]}
-              headings={[{ title: "Product" }, { title: "Type" }, { title: "Try-on image" }, { title: "Store status" }, { title: "", alignment: "end" }]}
+              headings={[{ title: "Product" }, { title: "Status" }, { title: "Show try-on" }, { title: "Try-on image" }, { title: "", alignment: "end" }]}
               pagination={{
                 hasNext: page < pages,
                 hasPrevious: page > 1,
@@ -337,44 +324,52 @@ export default function Dashboard() {
                 const pending = pendingIntent === "generate" && fetcher.formData?.get("productId") === p.id;
                 return (
                   <IndexTable.Row id={p.id} key={p.id} position={i} selected={selectedIds.includes(p.id)}>
+                    {/* Product: photo, name (2 lines max), type · store status */}
                     <IndexTable.Cell>
-                      <InlineStack gap="300" blockAlign="center" wrap={false}>
-                        <ClickableThumb src={p.thumb} alt={p.title} onClick={() => setCompare(p)} size={52} />
-                        <div style={{ maxWidth: 340, whiteSpace: "normal" }}>
-                          <Button variant="plain" onClick={() => navigate(`/app/products/${numericId(p.id)}`)}>{p.title}</Button>
-                          {p.description && <Text as="p" tone="subdued" variant="bodySm">{short(p.description, 70)}</Text>}
+                      <div style={{ display: "flex", gap: 12, alignItems: "center", width: 330 }}>
+                        <ClickableThumb src={p.thumb} alt={p.title} onClick={() => setCompare(p)} size={44} />
+                        <div style={{ minWidth: 0, whiteSpace: "normal" }}>
+                          <a href={`/app/products/${numericId(p.id)}`} title={p.title}
+                            onClick={(e) => { e.preventDefault(); e.stopPropagation(); navigate(`/app/products/${numericId(p.id)}`); }}
+                            style={{ ...CLAMP(2), color: "#303030", fontWeight: 600, fontSize: 13, lineHeight: "18px", textDecoration: "none" }}
+                            className="tryon-title">{p.title}</a>
+                          <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 4, fontSize: 12, color: "#616161" }}>
+                            <span>{KIND_LABEL[p.kind]}{p.kindManual ? " (set by you)" : ""}</span>
+                            <span style={{ color: "#c9c9c9" }}>•</span>
+                            <span style={{ color: p.status === "ACTIVE" ? "#0c5132" : "#616161" }}>{ps.label}</span>
+                          </div>
                         </div>
-                      </InlineStack>
+                      </div>
                     </IndexTable.Cell>
+                    {/* Status: badge(s) + error, all starting on the same line in every row */}
                     <IndexTable.Cell>
-                      <BlockStack gap="050">
-                        <Badge tone={p.kind === "bracelet" ? "info" : p.kind === "other" ? undefined : "success"}>{KIND_LABEL[p.kind]}</Badge>
-                        <Text as="span" tone="subdued" variant="bodySm">{p.kindManual ? "Set by you" : "Auto-detected"}</Text>
-                      </BlockStack>
+                      <div style={{ width: 230, whiteSpace: "normal" }}>
+                        <InlineStack gap="100">
+                          <Badge tone={st.tone}>{st.label}</Badge>
+                          {p.tryon.stale && <Badge tone="warning">Photo changed</Badge>}
+                        </InlineStack>
+                        {p.tryon.status === "failed" && p.tryon.error &&
+                          <div title={p.tryon.error} style={{ ...CLAMP(2), color: "#8e1f0b", fontSize: 12, lineHeight: "16px", marginTop: 4 }}>{p.tryon.error}</div>}
+                      </div>
                     </IndexTable.Cell>
+                    {/* Show try-on: only when there is a try-on image */}
                     <IndexTable.Cell>
-                      <InlineStack gap="300" blockAlign="center" wrap={false}>
-                        {p.tryon.image
-                          ? <ClickableThumb src={p.tryon.image} alt="Try-on" onClick={() => setCompare(p)} size={52} />
-                          : <div style={{ width: 52, height: 52, borderRadius: 8, border: "1px dashed #c9cccf", display: "flex", alignItems: "center", justifyContent: "center", color: "#8c9196", fontSize: 18 }}>+</div>}
-                        <BlockStack gap="050">
-                          <InlineStack gap="100">
-                            <Badge tone={st.tone}>{st.label}</Badge>
-                            {p.tryon.stale && <Badge tone="warning">Photo changed</Badge>}
-                          </InlineStack>
-                          {p.tryon.status === "failed" && <div style={{ maxWidth: 220, whiteSpace: "normal" }}><Text as="p" tone="critical" variant="bodySm">{short(p.tryon.error ?? "", 90)}</Text></div>}
-                        </BlockStack>
-                      </InlineStack>
+                      {p.tryon.image && (p.tryon.status === "ready" || p.tryon.status === "manual")
+                        ? <ShowOnStoreToggle productId={p.id} enabled={p.tryon.enabled} />
+                        : <Text as="span" tone="subdued">—</Text>}
                     </IndexTable.Cell>
-                    <IndexTable.Cell><Badge tone={ps.tone}>{ps.label}</Badge></IndexTable.Cell>
+                    {/* Try-on image: only the current one (previous + Restore are on the product page) */}
                     <IndexTable.Cell>
-                      <InlineStack align="end">
-                        <Button size="slim" variant={p.tryon.status === "none" ? "primary" : "secondary"}
-                          disabled={!p.mediaUrl || !canGenerate || isBusy(p.tryon.status) || p.kind === "other"} loading={pending}
-                          onClick={() => post({ intent: "generate", productId: p.id })}>
-                          {p.tryon.status === "none" ? "Generate" : "Regenerate"}
-                        </Button>
-                      </InlineStack>
+                      {p.tryon.image
+                        ? <ClickableThumb src={p.tryon.image} alt="Try-on" onClick={() => setCompare(p)} size={44} />
+                        : <div style={{ width: 44, height: 44, borderRadius: 8, border: "1px dashed #c9cccf", display: "flex", alignItems: "center", justifyContent: "center", color: "#8c9196" }}>—</div>}
+                    </IndexTable.Cell>
+                    {/* Actions: the main one + ⋯ for the rest */}
+                    <IndexTable.Cell>
+                      <RowActions p={p} pending={pending} canGenerate={canGenerate}
+                        onGenerate={() => post({ intent: "generate", productId: p.id })}
+                        onCompare={() => setCompare(p)}
+                        onOpen={() => navigate(`/app/products/${numericId(p.id)}`)} />
                     </IndexTable.Cell>
                   </IndexTable.Row>
                 );
@@ -411,7 +406,121 @@ export default function Dashboard() {
       <CompareModal
         open={!!compare} onClose={() => setCompare(null)} title={compare?.title ?? ""}
         photo={compare?.mediaUrl ?? null} tryon={compare?.tryon.image ?? null} view={compare?.tryon.view ?? "photo"} kind={compare?.kind}
+        previous={compare?.tryon.previousImage ?? null}
       />
     </Page>
+  );
+}
+
+
+
+/** CSS for "at most n lines, then …" */
+const CLAMP = (n: number): React.CSSProperties => ({ display: "-webkit-box", WebkitLineClamp: n, WebkitBoxOrient: "vertical", overflow: "hidden" });
+
+/* "On store" in a row: show / hide this product's try-on on the store (saved at once, like the product page). */
+function ShowOnStoreToggle({ productId, enabled }: { productId: string; enabled: boolean }) {
+  const f = useFetcher<{ ok: boolean; message?: string; error?: string }>();
+  const shopify = useAppBridge();
+  const revalidator = useRevalidator();
+  const [on, setOn] = useState(enabled);
+  useEffect(() => setOn(enabled), [enabled]);
+  useEffect(() => {
+    if (f.state !== "idle" || !f.data) return;
+    if (f.data.ok) shopify.toast.show(f.data.message || "Saved");
+    else { shopify.toast.show(f.data.error || "Could not save", { isError: true }); setOn(enabled); }
+    revalidator.revalidate();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [f.state, f.data]);
+  const busy = f.state !== "idle";
+  return (
+    <div onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} role="presentation"
+      style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <button type="button" role="switch" aria-checked={on} aria-label="Show the try-on on the store" disabled={busy}
+        title={on ? "Shown on the store: click to hide" : "Hidden on the store: click to show"}
+        onClick={() => { const v = !on; setOn(v); f.submit({ intent: "enabled", enabled: String(v) }, { method: "post", action: `/app/products/${numericId(productId)}` }); }}
+        style={{ position: "relative", width: 40, height: 22, flex: "none", borderRadius: 11, border: 0, padding: 0, cursor: "pointer",
+          background: on ? "#303030" : "#cccccc", transition: "background .15s", opacity: busy ? .6 : 1 }}>
+        <span style={{ position: "absolute", top: 2, left: on ? 20 : 2, width: 18, height: 18, borderRadius: "50%", background: "#fff",
+          boxShadow: "0 1px 2px rgba(0,0,0,.3)", transition: "left .15s" }} />
+      </button>
+      <span style={{ fontSize: 12, color: on ? "#303030" : "#8a8a8a" }}>{on ? "Shown" : "Hidden"}</span>
+    </div>
+  );
+}
+
+const STYLES = `
+  .tryon-stats { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .tryon-stats > * + * { border-left: 1px solid #ebebeb; }
+  @media (max-width: 760px) { .tryon-stats { grid-template-columns: repeat(2, 1fr); } .tryon-stats > *:nth-child(3) { border-left: 0; } .tryon-stats > *:nth-child(n+3) { border-top: 1px solid #ebebeb; } }
+  .tryon-stat { padding: 16px 20px; min-height: 112px; display: flex; flex-direction: column; gap: 6px; text-align: left; background: none; border: 0; font: inherit; }
+  button.tryon-stat { cursor: pointer; } button.tryon-stat:hover { background: #f7f7f7; }
+  .tryon-title:hover { text-decoration: underline !important; color: #005bd3 !important; }
+`;
+
+/** One part of the summary card: label, big number (optionally "of N" + progress), a short note. */
+function Stat({ label, value, of, note, noteTone, progress, onClick }: {
+  label: string; value: number; of?: number; note: string; noteTone?: "critical"; progress?: number; onClick?: () => void;
+}) {
+  const body = (
+    <>
+      <Text as="span" variant="bodySm" tone="subdued" fontWeight="medium">{label}</Text>
+      <InlineStack gap="100" blockAlign="baseline">
+        <Text as="span" variant="heading2xl">{value}</Text>
+        {of != null && <Text as="span" tone="subdued">of {of}</Text>}
+      </InlineStack>
+      {progress != null && <ProgressBar progress={progress} size="small" tone="success" />}
+      <Text as="span" variant="bodySm" tone={noteTone ?? "subdued"}>{note}</Text>
+    </>
+  );
+  return onClick
+    ? <button type="button" className="tryon-stat" onClick={onClick} title={`Show only ${label.toLowerCase()}`}>{body}</button>
+    : <div className="tryon-stat">{body}</div>;
+}
+
+/** Toasts the result of a row fetcher (upload) and refreshes the list. */
+function useResultToast(f: { state: string; data?: { ok: boolean; message?: string; error?: string } }) {
+  const shopify = useAppBridge();
+  const revalidator = useRevalidator();
+  useEffect(() => {
+    if (f.state !== "idle" || !f.data) return;
+    if (f.data.ok) shopify.toast.show(f.data.message || "Done");
+    else shopify.toast.show(f.data.error || "Something went wrong", { isError: true });
+    revalidator.revalidate();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [f.state, f.data]);
+}
+
+/* Row actions: the main one (Generate / Regenerate) and a ⋯ menu with Upload image (the merchant's own try-on PNG),
+   Compare and Open product (previous image + Restore are on the product page). Clicks never select the table row. */
+function RowActions({ p, pending, canGenerate, onGenerate, onCompare, onOpen }: {
+  p: { id: string; kind: string; mediaUrl: string | null; tryon: { status: AssetStatus; hasPrevious: boolean } };
+  pending: boolean; canGenerate: boolean; onGenerate: () => void; onCompare: () => void; onOpen: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const upload = useFetcher<{ ok: boolean; message?: string; error?: string }>();
+  useResultToast(upload);
+  const input = useRef<HTMLInputElement>(null);
+  const action = `/app/products/${numericId(p.id)}`;
+  const busy = isBusy(p.tryon.status), other = p.kind === "other";
+  return (
+    <div onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} role="presentation"
+      style={{ display: "flex", gap: 8, justifyContent: "flex-end", alignItems: "center" }}>
+      <input ref={input} type="file" accept="image/png" hidden onClick={(e) => e.stopPropagation()} onChange={(e) => {
+        const file = e.target.files?.[0]; e.target.value = ""; if (!file) return;
+        const fd = new FormData(); fd.append("intent", "upload"); fd.append("file", file);
+        upload.submit(fd, { method: "post", action, encType: "multipart/form-data" });
+      }} />
+      <Button size="slim" variant={p.tryon.status === "none" ? "primary" : "secondary"}
+        disabled={!p.mediaUrl || !canGenerate || busy || other} loading={pending}
+        onClick={onGenerate}>{p.tryon.status === "none" ? "Generate" : "Regenerate"}</Button>
+      <Popover active={open} onClose={() => setOpen(false)} preferredAlignment="right"
+        activator={<Button size="slim" accessibilityLabel="More actions" loading={upload.state !== "idle"} onClick={() => setOpen((o) => !o)}>⋯</Button>}>
+        <ActionList actionRole="menuitem" onActionAnyItem={() => setOpen(false)} items={[
+          { content: "Upload image…", helpText: "Your own PNG, transparent background", disabled: other || busy, onAction: () => input.current?.click() },
+          { content: "Compare photo and try-on", onAction: onCompare },
+          { content: "Open product page", onAction: onOpen },
+        ]} />
+      </Popover>
+    </div>
   );
 }

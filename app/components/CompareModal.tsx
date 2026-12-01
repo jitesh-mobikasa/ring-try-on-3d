@@ -14,13 +14,14 @@ interface CompareModalProps {
   tryon: string | null;
   view: AssetView;
   kind?: "ring" | "bracelet" | "other";   // bracelets: front view on the wrist (not wrapped round a finger)
+  previous?: string | null;   // the backup try-on image (shown as a third pane)
 }
 
-export function CompareModal({ open, onClose, title, photo, tryon, view, kind = "ring" }: CompareModalProps) {
+export function CompareModal({ open, onClose, title, photo, tryon, view, kind = "ring", previous = null }: CompareModalProps) {
   return (
     <Modal open={open} onClose={onClose} title={title} size="large">
       <Modal.Section>
-        <InlineGrid columns={{ xs: 1, md: 2 }} gap="400">
+        <InlineGrid columns={{ xs: 1, md: previous ? 3 : 2 }} gap="400">
           <Pane label="Product photo" note="Original image from Shopify" src={photo ? withWidth(photo, 1200) : null} />
           <Pane
             label="Try-on image"
@@ -36,6 +37,7 @@ export function CompareModal({ open, onClose, title, photo, tryon, view, kind = 
               </Badge>
             )}
           />
+          {previous && <Pane label="Previous try-on image" note="Restore previous brings it back" src={previous} checker />}
         </InlineGrid>
       </Modal.Section>
     </Modal>
@@ -71,6 +73,15 @@ function Pane({ label, note, src, checker = false, badge }: PaneProps) {
 interface ClickableThumbProps { src: string | null; alt: string; onClick: () => void; size?: number }
 
 /** A thumbnail that opens the comparison when clicked. */
+/** Shopify's CDN now and then answers 502 for a file that is fine: try again twice, a moment later. */
+export function retryImage(e: React.SyntheticEvent<HTMLImageElement>) {
+  const img = e.currentTarget, n = Number(img.dataset.retry || 0);
+  if (n >= 2) return;
+  img.dataset.retry = String(n + 1);
+  const u = new URL(img.src); u.searchParams.set("retry", String(n + 1));
+  setTimeout(() => { img.src = u.toString(); }, 800 * (n + 1));
+}
+
 export function ClickableThumb({ src, alt, onClick, size = 48 }: ClickableThumbProps) {
   if (!src) return <Text as="span" tone="subdued">—</Text>;
   return (
@@ -78,9 +89,9 @@ export function ClickableThumb({ src, alt, onClick, size = 48 }: ClickableThumbP
       type="button"
       onClick={(e) => { e.stopPropagation(); onClick(); }}
       title="Click to compare"
-      style={{ padding: 0, border: "1px solid #e3e3e3", borderRadius: 8, background: CHECKER, cursor: "zoom-in", width: size, height: size, overflow: "hidden" }}
+      style={{ padding: 0, border: "1px solid #e3e3e3", borderRadius: 8, background: CHECKER, cursor: "zoom-in", width: size, height: size, minWidth: size, flex: "none", overflow: "hidden" }}
     >
-      <img src={src} alt={alt} style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />
+      <img src={src} alt={alt} onError={retryImage} style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />
     </button>
   );
 }
